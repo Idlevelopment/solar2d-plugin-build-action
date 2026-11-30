@@ -1,0 +1,158 @@
+name: 'Solar2D Plugin Build'
+description: 'Build a Solar2D native plugin (Android AAR + Lua bytecode) against a Solar2D release and publish per-platform release tarballs'
+author: 'Idlevelopment'
+branding:
+  icon: 'package'
+  color: 'orange'
+
+inputs:
+  solar2d-build:
+    description: 'Solar2D build to compile against, e.g. 2026.3736. Its macOS DMG provides Corona.aar and luac.'
+    required: true
+  gradle-task:
+    description: 'Gradle task that builds the plugin and writes its binaries into plugins-dir.'
+    default: ':plugin:refreshDirectoryPlugin'
+  android-dir:
+    description: 'Directory containing the Gradle wrapper.'
+    default: 'android'
+  plugins-dir:
+    description: 'Directory-plugin layout root: <plugins-dir>/<build>/<platform>/. Each platform folder becomes <build>-<platform>.tgz.'
+    default: 'plugins'
+  java-version:
+    description: 'Temurin JDK version used to run Gradle.'
+    default: '17'
+  release:
+    description: 'auto (release on push/dispatch to the default branch, never on pull requests), true, or false.'
+    default: 'auto'
+  directory-pat:
+    description: 'Optional token with repo scope. When set, asks solar2d/plugins.solar2d.com to refresh this plugin after a release.'
+    default: ''
+  github-token:
+    description: 'Token used to read and create releases. Needs contents: write.'
+    default: ${{ github.token }}
+
+outputs:
+  tarballs-dir:
+    description: 'Directory holding the <build>-<platform>.tgz files.'
+    value: ${{ steps.package.outputs.dir }}
+  tag:
+    description: 'Release tag created (v<N>), empty when no release was made.'
+    value: ${{ steps.tag.outputs.tag }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check runner
+      shell: bash
+      run: |
+        [ "$RUNNER_OS" = "macOS" ] || { echo "::error::solar2d-plugin-build-action needs a macOS runner (it mounts the Solar2D DMG)"; exit 1; }
+
+    - uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: ${{ inputs.java-version }}
+
+    - name: Cache Solar2D DMG and Gradle
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/s2d-dmg
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: ${{ runner.os }}-s2d-${{ inputs.solar2d-build }}-${{ hashFiles(format('{0}/**/*.gradle*', inputs.android-dir), format('{0}/gradle/wrapper/gradle-wrapper.properties', inputs.android-dir)) }}
+        restore-keys: ${{ runner.os }}-s2d-${{ inputs.solar2d-build }}-
+
+    - name: Mount Solar2D
+      shell: bash
+      env:
+        S2D_BUILD_NAME: ${{ inputs.solar2d-build }}
+      run: |
+        set -e
+        BUILD_NUMBER="${S2D_BUILD_NAME#*.}"
+        [ "$BUILD_NUMBER" != "$S2D_BUILD_NAME" ] || { echo "::error::solar2d-build must look like 2026.3736"; exit 1; }
+        DMG="$HOME/s2d-dmg/Solar2D-$BUILD_NUMBER.dmg"
+        if [ ! -f "$DMG" ]; then
+          mkdir -p "$(dirname "$DMG")"
+          curl -fL "https://github.com/coronalabs/corona/releases/download/$BUILD_NUMBER/Solar2D-macOS-$S2D_BUILD_NAME.dmg" -o "$DMG"
+        fi
+        hdiutil attach "$DMG" -readonly -nobrowse -noautoopen -mountpoint "$RUNNER_TEMP/S2D"
+        NATIVE="$RUNNER_TEMP/S2D/Corona-$BUILD_NUMBER/Native"
+        [ -f "$NATIVE/Corona/android/lib/gradle/Corona.aar" ] || { echo "::error::Corona.aar not found in $NATIVE"; exit 1; }
+        # Standard Solar2D plugin Gradle files look up Corona.aar and luac here
+        mkdir -p "$HOME/Library/Application Support/Corona"
+        ln -sfn "$NATIVE" "$HOME/Library/Application Support/Corona/Native"
+
+    - name: Build plugin
+      shell: bash
+      working-directory: ${{ inputs.android-dir }}
+      run: ./gradlew --no-daemon "${{ inputs.gradle-task }}"
+
+    - name: Package platform tarballs
+      id: package
+      shell: bash
+      env:
+        PLUGINS_DIR: ${{ inputs.plugins-dir }}
+      run: |
+        set -e
+        OUT="$RUNNER_TEMP/solar2d-plugin-dist"
+        rm -rf "$OUT"; mkdir -p "$OUT"
+        cd "$PLUGINS_DIR"
+        for build in */; do
+          build="${build%/}"
+          for platform in "$build"/*/; do
+            platform="$(basename "$platform")"
+            ( cd "$build/$platform" && ls * > /dev/null 2>&1 && COPYFILE_DISABLE=true tar -czvf "$OUT/$build-$platform.tgz" --exclude='.*' * ) || true
+          done
+        done
+        ls "$OUT"/*.tgz > /dev/null 2>&1 || { echo "::error::No tarballs produced from $PLUGINS_DIR"; exit 1; }
+        ls -la "$OUT"
+        echo "dir=$OUT" >> "$GITHUB_OUTPUT"
+
+    - name: Unmount Solar2D
+      if: always()
+      shell: bash
+      run: hdiutil detach "$RUNNER_TEMP/S2D" 2>/dev/null || true
+
+    - name: Decide release
+      id: decide
+      shell: bash
+      run: |
+        case "${{ inputs.release }}" in
+          true) r=true ;;
+          false) r=false ;;
+          auto)
+            if [ "${{ github.event_name }}" != "pull_request" ] && [ "${{ github.ref }}" = "refs/heads/${{ github.event.repository.default_branch }}" ]; then r=true; else r=false; fi ;;
+          *) echo "::error::release must be auto, true or false"; exit 1 ;;
+        esac
+        echo "release=$r" >> "$GITHUB_OUTPUT"
+
+    - name: Next release tag
+      id: tag
+      if: steps.decide.outputs.release == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        last=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+          --jq '[.[].tag_name | select(test("^v[0-9]+$")) | ltrimstr("v") | tonumber] | max // 0')
+        echo "tag=v$((last + 1))" >> "$GITHUB_OUTPUT"
+
+    - name: Release
+      if: steps.decide.outputs.release == 'true'
+      uses: softprops/action-gh-release@v3
+      with:
+        token: ${{ inputs.github-token }}
+        tag_name: ${{ steps.tag.outputs.tag }}
+        name: Release ${{ steps.tag.outputs.tag }}
+        generate_release_notes: true
+        files: ${{ steps.package.outputs.dir }}/*.tgz
+
+    - name: Directory update request
+      if: steps.decide.outputs.release == 'true' && inputs.directory-pat != ''
+      shell: bash
+      env:
+        PAT: ${{ inputs.directory-pat }}
+      run: |
+        curl -fsS -X POST https://api.github.com/repos/solar2d/plugins.solar2d.com/dispatches \
+          -H "authorization: Bearer $PAT" -H 'content-type: application/json' \
+          -d "{\"event_type\":\"repo_updated\",\"client_payload\":{\"repo\":\"$GITHUB_REPOSITORY\"}}"
