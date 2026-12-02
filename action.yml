@@ -1,5 +1,5 @@
 name: 'Solar2D Plugin Build'
-description: 'Build a Solar2D native plugin (Android AAR + Lua bytecode) against a Solar2D release and publish per-platform release tarballs'
+description: 'Build a Solar2D native plugin (Android AAR + Lua bytecode) and publish per-platform tarballs as a GitHub release'
 author: 'Idlevelopment'
 branding:
   icon: 'package'
