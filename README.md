@@ -70,6 +70,12 @@ Apps can then use a release without the plugin directory:
 | `tarballs-dir` | Directory with the `.tgz` files |
 | `tag` | Created release tag, empty if none |
 
+## Releasing this action
+
+Run the **Release** workflow on `main` (Actions → Release → Run workflow) and pick major/minor/patch. It tags
+`vX.Y.Z`, moves the major tag `vX` that consumers reference (`@v1`), and publishes a GitHub release. The first run
+creates `v1.0.0`.
+
 ## License
 
 MIT
